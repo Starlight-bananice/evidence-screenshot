@@ -1,0 +1,5 @@
+pyinstaller==6.16.0
+openpyxl==3.1.5
+lxml==6.0.2
+Pillow==12.2.0
+tzdata==2025.2
