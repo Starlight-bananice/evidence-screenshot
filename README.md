@@ -15,6 +15,8 @@
 
 首次打开时，macOS 可能提示无法验证开发者。这一版没有 Apple 公证。确认下载来源后，可参考 [Apple 的打开方式](https://support.apple.com/zh-cn/102445)。
 
+主窗口标题旁显示版本号。应用启动时会定期检查 GitHub Releases，也可点击窗口底部的「检查更新」。确认「下载并安装」后，应用会校验安装包、更新并重新打开当前工作簿。微信自动截图权限可能需要在系统设置里重新确认。
+
 ## 浏览器与截图
 
 内置浏览器可以直接使用。若要复用日常 Chrome 的登录状态，需要在对应 Chrome 配置里安装并启用 OpenCLI Browser Bridge，并在本机安装 [OpenCLI](https://github.com/jackwener/opencli) 命令。工具栏的「浏览器」可切换两种模式。

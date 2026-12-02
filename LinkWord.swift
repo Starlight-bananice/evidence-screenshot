@@ -149,6 +149,10 @@ final class LinkWord: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
     var exportButton: NSButton!
     var exportCheckedButton: NSButton!
     var addressHeight: NSLayoutConstraint!
+    let updater = AppUpdate()
+    var availableUpdate: AppUpdate.Release?
+    var checkingUpdate = false
+    var updateButton: NSButton!
 
     func resource(_ name: String, _ ext: String) -> URL {
         Bundle.main.url(forResource: name, withExtension: ext)!
@@ -169,6 +173,15 @@ final class LinkWord: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         window.center()
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        let arguments = ProcessInfo.processInfo.arguments
+        if arguments.count == 3, arguments[1] == "--resume-workbook" {
+            let workbook = URL(fileURLWithPath: arguments[2])
+            start { try await self.loadWorkbook(workbook) }
+        }
+        let lastCheck = UserDefaults.standard.object(forKey: "lastSuccessfulUpdateCheck") as? Date ?? .distantPast
+        if Date().timeIntervalSince(lastCheck) >= 24 * 60 * 60 {
+            checkUpdates(interactive: false)
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
@@ -248,7 +261,11 @@ final class LinkWord: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         icon.widthAnchor.constraint(equalToConstant: 46).isActive = true
         icon.heightAnchor.constraint(equalToConstant: 46).isActive = true
         let title = heading("取证截图", size: 22)
-        let brand = NSStackView(views: [title, sourceLabel])
+        let version = NSTextField(labelWithString: "v" + AppUpdate.currentVersion)
+        version.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        version.textColor = .secondaryLabelColor
+        version.toolTip = "当前版本 " + AppUpdate.currentVersion
+        let brand = NSStackView(views: [horizontal([title, version], gap: 8), sourceLabel])
         brand.orientation = .vertical
         brand.alignment = .leading
         brand.spacing = 2
@@ -334,7 +351,9 @@ final class LinkWord: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         progressBar.controlSize = .small
         progressBar.style = .bar
         progressBar.widthAnchor.constraint(equalToConstant: 94).isActive = true
-        let footer = horizontal([notice, NSView(), progressBar, completionLabel], gap: 10)
+        updateButton = button("检查更新", #selector(checkForUpdates))
+        updateButton.controlSize = .small
+        let footer = horizontal([notice, NSView(), updateButton, progressBar, completionLabel], gap: 10)
         footer.setHuggingPriority(.defaultLow, for: .horizontal)
 
         add([top, shelf, sidebar, detail, footer], to: content)
@@ -706,6 +725,7 @@ final class LinkWord: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
     func updateButtons() {
         selectionLabel.stringValue = checkedRows.isEmpty ? "未勾选" : "已勾选 \(checkedRows.count) 条"
         let idle = task == nil
+        updateButton.isEnabled = idle && !checkingUpdate
         fileButton.isEnabled = idle
         keyword.isEnabled = idle
         browserMode.isEnabled = idle
@@ -737,6 +757,84 @@ final class LinkWord: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         let dialog = NSAlert()
         dialog.messageText = message
         dialog.beginSheetModal(for: window)
+    }
+
+    @objc func checkForUpdates() {
+        guard task == nil, window.attachedSheet == nil else { return }
+        if let availableUpdate {
+            Task { await offerUpdate(availableUpdate) }
+        } else {
+            checkUpdates(interactive: true)
+        }
+    }
+
+    private func checkUpdates(interactive: Bool) {
+        guard !checkingUpdate else { return }
+        checkingUpdate = true
+        if interactive { updateButton.title = "正在检查" }
+        updateButtons()
+        Task {
+            defer {
+                checkingUpdate = false
+                updateButton.title = availableUpdate.map { "更新到 v\($0.version)" } ?? "检查更新"
+                updateButtons()
+            }
+            do {
+                availableUpdate = try await updater.latest()
+                // Keep checking on next launch until the available update has been installed.
+                if availableUpdate == nil {
+                    UserDefaults.standard.set(Date(), forKey: "lastSuccessfulUpdateCheck")
+                }
+                if interactive, task == nil, window.attachedSheet == nil {
+                    if let availableUpdate {
+                        await offerUpdate(availableUpdate)
+                    } else {
+                        alert("暂无可用更新，当前版本 v" + AppUpdate.currentVersion)
+                    }
+                }
+            } catch {
+                if interactive, window.attachedSheet == nil {
+                    let dialog = NSAlert()
+                    dialog.messageText = "无法检查更新"
+                    dialog.informativeText = error.localizedDescription
+                    dialog.addButton(withTitle: "打开 GitHub 发布页")
+                    dialog.addButton(withTitle: "关闭")
+                    if await dialog.beginSheetModal(for: window) == .alertFirstButtonReturn {
+                        NSWorkspace.shared.open(AppUpdate.releasesURL)
+                    }
+                }
+            }
+        }
+    }
+
+    private func offerUpdate(_ release: AppUpdate.Release) async {
+        guard task == nil, window.attachedSheet == nil else { return }
+        let dialog = NSAlert()
+        dialog.messageText = "取证截图 v\(release.version) 可用"
+        dialog.informativeText = "从 GitHub 下载并安装后，应用将重新启动。已保存的工作簿进度可以继续使用。"
+        dialog.addButton(withTitle: "下载并安装")
+        dialog.addButton(withTitle: "稍后")
+        dialog.addButton(withTitle: "打开 GitHub 发布页")
+        switch await dialog.beginSheetModal(for: window) {
+        case .alertFirstButtonReturn:
+            start {
+                self.notice.stringValue = "正在下载和校验 v\(release.version)…"
+                let installed = Bundle.main.bundleURL.resolvingSymlinksInPath()
+                let directory = try await self.updater.download(release, replacing: installed)
+                do {
+                    try Task.checkCancellation()
+                    try self.updater.install(from: directory, replacing: installed, resumeWorkbook: self.sourceURL)
+                } catch {
+                    try? FileManager.default.removeItem(at: directory)
+                    throw error
+                }
+                NSApp.terminate(nil)
+            }
+        case .alertThirdButtonReturn:
+            NSWorkspace.shared.open(AppUpdate.releasesURL)
+        default:
+            break
+        }
     }
 
     func office(_ arguments: [String]) async throws -> Data {
