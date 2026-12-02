@@ -13,7 +13,8 @@ mkdir -p "$app/Contents/MacOS" "$resources" "$swift_cache"
 
 swiftc -parse-as-library -module-cache-path "$swift_cache" \
   -target "$chip-apple-macosx14.0" "$source_dir/LinkWord.swift" "$source_dir/Chrome.swift" \
-  "$source_dir/Progress.swift" -o "$app/Contents/MacOS/LinkWord"
+  "$source_dir/Progress.swift" "$source_dir/WeChatCapture.swift" "$source_dir/WeChatAutomation.swift" \
+  -o "$app/Contents/MacOS/LinkWord"
 cp "$source_dir/Info.plist" "$app/Contents/"
 cp "$source_dir/版式.docx" "$source_dir/keyword.js" "$resources/"
 

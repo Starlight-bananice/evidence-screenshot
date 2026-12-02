@@ -1,6 +1,7 @@
 import AppKit
 import WebKit
 import UniformTypeIdentifiers
+import Vision
 
 struct Record: Codable {
     let row: Int
@@ -22,6 +23,36 @@ struct UnavailableLink: LocalizedError {
 struct Failure: LocalizedError {
     let errorDescription: String?
     init(_ message: String) { errorDescription = message }
+}
+
+private enum DeletionNotice {
+    static let headings: Set<String> = [
+        "此内容因违规无法查看", "此内容已被发布者删除", "此内容已被作者删除",
+        "此内容已被删除", "此内容已删除", "该内容已删除", "该内容已被发布者删除", "内容已被删除",
+        "内容已被作者删除", "内容已被发布者删除", "该内容不存在", "此内容不存在",
+        "视频已被作者删除", "视频已被删除", "视频已删除", "该视频已被删除",
+        "此视频已被删除", "该视频已删除", "视频已下架", "该视频因违规无法播放",
+        "该文章已删除", "文章已被删除", "文章已被作者删除", "文章已被发布者删除",
+        "根据作者隐私设置无法查看该内容", "根据作者隐私设置无法查看此内容",
+        "根据作者隐私设置无法查看该视频"
+    ]
+
+    static func appears(in path: String) throws -> Bool {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.recognitionLanguages = ["zh-Hans", "en-US"]
+        request.minimumTextHeight = 0.009
+        request.regionOfInterest = CGRect(x: 0.18, y: 0.18, width: 0.64, height: 0.81)
+        try VNImageRequestHandler(url: URL(fileURLWithPath: path)).perform([request])
+        let lines = request.results ?? []
+        // A deletion page shows a short, centered heading. Avoid matching a passage in an article.
+        guard lines.count <= 14 else { return false }
+        return lines.contains { line in
+            guard abs(line.boundingBox.midX - 0.5) <= 0.13,
+                  let candidate = line.topCandidates(1).first else { return false }
+            return headings.contains(candidate.string.filter { !$0.isWhitespace && !$0.isPunctuation })
+        }
+    }
 }
 
 func site(_ value: String) -> URL? {
@@ -58,13 +89,6 @@ final class AddressBar: NSView {
         text.draw(with: bounds.insetBy(dx: 19, dy: 7), options: [.usesLineFragmentOrigin, .usesFontLeading])
     }
 
-    func image() -> NSImage? {
-        guard let rep = bitmapImageRepForCachingDisplay(in: bounds) else { return nil }
-        cacheDisplay(in: bounds, to: rep)
-        let image = NSImage(size: bounds.size)
-        image.addRepresentation(rep)
-        return image
-    }
 }
 
 @main
@@ -73,6 +97,9 @@ final class LinkWord: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
                       WKNavigationDelegate, WKUIDelegate, NSWindowDelegate, NSTextFieldDelegate {
     let browser = WKWebView()
     let chrome = Chrome()
+    let wechat = WeChatCapture()
+    lazy var wechatAutomation = WeChatAutomation(capture: wechat)
+    let autoWeChat = NSButton(checkboxWithTitle: "微信自动截图", target: nil, action: nil)
     let chromePreview = NSImageView()
     let browserMode = NSPopUpButton()
     let queueFilter = NSPopUpButton()
@@ -112,6 +139,7 @@ final class LinkWord: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
     var batchButton: NSButton!
     var rerunCheckedButton: NSButton!
     var checkUnavailableButton: NSButton!
+    var checkUndeletedButton: NSButton!
     var removeButton: NSButton!
     var undoRemoveButton: NSButton!
     var openButton: NSButton!
@@ -119,6 +147,7 @@ final class LinkWord: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
     var importButton: NSButton!
     var stopButton: NSButton!
     var exportButton: NSButton!
+    var exportCheckedButton: NSButton!
     var addressHeight: NSLayoutConstraint!
 
     func resource(_ name: String, _ ext: String) -> URL {
@@ -188,6 +217,8 @@ final class LinkWord: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         batchButton = button("截图未完成", #selector(runBatch), symbol: "viewfinder", primary: true)
         rerunCheckedButton = button("截图勾选", #selector(runChecked))
         checkUnavailableButton = button("勾选不可用", #selector(checkUnavailable))
+        checkUndeletedButton = button("勾选未删除", #selector(checkUndeleted))
+        checkUndeletedButton.toolTip = "检查当前关键词的已保存截图，勾选未显示删除或失效提示的条目。"
         removeButton = button("移除", #selector(removeChecked))
         undoRemoveButton = button("恢复移除", #selector(restoreRemoved))
         openButton = button("打开网页", #selector(openSelected), symbol: "arrow.up.right.square")
@@ -195,6 +226,7 @@ final class LinkWord: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         importButton = button("补传图片", #selector(importScreenshot), symbol: "photo.badge.plus")
         stopButton = button("停止", #selector(stopBatch), symbol: "stop.fill")
         exportButton = button("导出 Word", #selector(exportWord), symbol: "square.and.arrow.up")
+        exportCheckedButton = button("导出勾选", #selector(exportCheckedWord))
         exportButton.keyEquivalent = "e"
         exportButton.keyEquivalentModifierMask = [.command]
 
@@ -227,7 +259,10 @@ final class LinkWord: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         let top = horizontal([icon, brand, NSView(), fileButton, batchButton, stopButton, exportButton], gap: 10)
         top.setHuggingPriority(.defaultLow, for: .horizontal)
 
-        let controls = horizontal([heading("关键词", size: 12), keyword, heading("浏览器", size: 12), browserMode], gap: 10)
+        autoWeChat.toolTip = "自动在电脑版微信顶部打开链接。首次运行需授权和标记放大镜。"
+        autoWeChat.target = self
+        autoWeChat.action = #selector(changeWeChatMode)
+        let controls = horizontal([heading("关键词", size: 12), keyword, heading("浏览器", size: 12), browserMode, autoWeChat], gap: 10)
         let shelf = panel(.white)
         shelf.layer?.cornerRadius = 10
         fill(controls, inside: shelf, inset: 12)
@@ -235,16 +270,17 @@ final class LinkWord: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         let sidebar = panel(.white)
         sidebar.layer?.cornerRadius = 10
         let filterLabel = heading("链接列表", size: 15)
-        queueFilter.addItems(withTitles: ["全部", "待截图", "已截图", "不可用"])
+        queueFilter.addItems(withTitles: ["全部", "待截图", "已截图", "不可用", "微信待截图", "网页待截图"])
         queueFilter.target = self
         queueFilter.action = #selector(changeFilter)
         let filters = horizontal([filterLabel, NSView(), queueFilter], gap: 8)
         selectionLabel.textColor = .secondaryLabelColor
         selectionLabel.font = .systemFont(ofSize: 11)
-        let rowActions = horizontal([checkUnavailableButton, rerunCheckedButton, removeButton], gap: 5)
-        let compactActions: [NSButton] = [checkUnavailableButton, rerunCheckedButton, removeButton, undoRemoveButton]
+        let rowActions = horizontal([checkUnavailableButton, checkUndeletedButton, rerunCheckedButton, removeButton], gap: 5)
+        let compactActions: [NSButton] = [checkUnavailableButton, checkUndeletedButton, rerunCheckedButton,
+                                          removeButton, undoRemoveButton, exportCheckedButton]
         for button in compactActions { button.controlSize = .small }
-        let selectionActions = horizontal([selectionLabel, NSView(), undoRemoveButton], gap: 8)
+        let selectionActions = horizontal([selectionLabel, NSView(), exportCheckedButton, undoRemoveButton], gap: 8)
 
         for (id, name, width) in [("checked","选",34),("record","链接 / 来源",235),("status","状态",99)] {
             let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(id))
@@ -486,7 +522,8 @@ final class LinkWord: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         let current = matchImage(item) != nil
         let outdated = item.image != nil && !current
         let unavailable = unavailability(of: item)
-        let detail = current ? item.status ?? "已截图" : (outdated ? "关键词已更改" : unavailable ?? item.status ?? "待处理")
+        let pending = linkPlatform(item).needsWeChat ? "微信待截图" : "待处理"
+        let detail = current ? item.status ?? "已截图" : (outdated ? "关键词已更改" : unavailable ?? item.status ?? pending)
         let summary: String
         if current && detail == "内置浏览器补截" { summary = "内置补截" }
         else if !current && !outdated && unavailable != nil { summary = "不可用" }
@@ -537,12 +574,11 @@ final class LinkWord: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
     }
 
     func unavailability(of item: Record) -> String? {
-        guard let url = site(item.url) else { return "无有效网页链接" }
-        if url.host == "channels.weixin.qq.com" && url.path == "/mobile/commonFinderJsApi.html" {
-            return "视频号需在微信打开"
-        }
-        return item.unavailableReason
+        guard site(item.url) != nil else { return "无有效网页链接" }
+        return linkPlatform(item).needsWeChat ? nil : item.unavailableReason
     }
+
+    func linkPlatform(_ item: Record) -> LinkPlatform { LinkPlatform(site(item.url)) }
 
     var pendingIndexes: [Int] {
         rows.indices.filter { matchImage(rows[$0]) == nil && unavailability(of: rows[$0]) == nil }
@@ -559,6 +595,35 @@ final class LinkWord: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         checkedRows.formUnion(ids)
         refresh()
         notice.stringValue = "已勾选 \(ids.count) 条失效或不支持网页打开的链接。"
+    }
+
+    @objc func checkUndeleted() {
+        let candidates = rows.compactMap { item -> (row: Int, image: String)? in
+            guard unavailability(of: item) == nil, let image = matchImage(item) else { return nil }
+            return (item.row, image)
+        }
+        guard !candidates.isEmpty else { return }
+        start {
+            var selected = Set<Int>()
+            var unreadable = 0
+            for (index, item) in candidates.enumerated() {
+                try Task.checkCancellation()
+                self.notice.stringValue = "正在检查截图 \(index + 1)/\(candidates.count)"
+                do {
+                    let deleted = try await Task.detached(priority: .userInitiated) {
+                        try DeletionNotice.appears(in: item.image)
+                    }.value
+                    if !deleted { selected.insert(item.row) }
+                } catch { unreadable += 1 }
+            }
+            try Task.checkCancellation()
+            self.checkedRows = selected
+            self.refresh()
+            let deleted = candidates.count - selected.count - unreadable
+            var result = "已勾选 \(selected.count) 条，排除 \(deleted) 条显示删除或失效的截图。"
+            if unreadable > 0 { result += "另有 \(unreadable) 张截图未能识别，可手动勾选。" }
+            self.notice.stringValue = result
+        }
     }
 
     @objc func removeChecked() {
@@ -613,6 +678,8 @@ final class LinkWord: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         case 1: visibleIndexes = pendingIndexes
         case 2: visibleIndexes = rows.indices.filter { matchImage(rows[$0]) != nil }
         case 3: visibleIndexes = rows.indices.filter { unavailability(of: rows[$0]) != nil }
+        case 4: visibleIndexes = pendingIndexes.filter { linkPlatform(rows[$0]).needsWeChat }
+        case 5: visibleIndexes = pendingIndexes.filter { !linkPlatform(rows[$0]).needsWeChat }
         default: visibleIndexes = Array(rows.indices)
         }
         list.reloadData()
@@ -642,19 +709,27 @@ final class LinkWord: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         fileButton.isEnabled = idle
         keyword.isEnabled = idle
         browserMode.isEnabled = idle
+        if #available(macOS 15.2, *) { autoWeChat.isEnabled = idle }
+        else { autoWeChat.isEnabled = false }
         queueFilter.isEnabled = idle
-        batchButton.isEnabled = idle && !pendingIndexes.isEmpty
+        batchButton.isEnabled = idle && visibleIndexes.contains {
+            rows.indices.contains($0) && matchImage(rows[$0]) == nil && unavailability(of: rows[$0]) == nil
+        }
         batchButton.title = "截图未完成"
         rerunCheckedButton.isEnabled = idle && !checkedRows.isEmpty
         checkUnavailableButton.isEnabled = idle && rows.contains { unavailability(of: $0) != nil }
+        checkUndeletedButton.isEnabled = idle && rows.contains { matchImage($0) != nil && unavailability(of: $0) == nil }
         removeButton.isEnabled = idle && !checkedRows.isEmpty
         removeButton.title = "移除"
         undoRemoveButton.isEnabled = idle && !removedRows.isEmpty
         undoRemoveButton.title = removedRows.isEmpty ? "恢复移除" : "恢复移除（\(removedRows.count)）"
         openButton.isEnabled = idle && rows.indices.contains(selectedIndex)
-        retryButton.isEnabled = idle && activeRow != nil && activeRow == selectedIndex
+        let selectedIsWeChat = rows.indices.contains(selectedIndex) && linkPlatform(rows[selectedIndex]).needsWeChat
+        openButton.title = selectedIsWeChat ? "微信取证" : "打开网页"
+        retryButton.isEnabled = idle && !selectedIsWeChat && activeRow != nil && activeRow == selectedIndex
         importButton.isEnabled = idle && rows.indices.contains(selectedIndex)
         exportButton.isEnabled = idle && !rows.isEmpty
+        exportCheckedButton.isEnabled = idle && !checkedRows.isEmpty
         stopButton.isEnabled = !idle
     }
 
@@ -735,18 +810,27 @@ final class LinkWord: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
     }
 
     @objc func runBatch() {
-        runCapture(pendingIndexes)
+        runCapture(visibleIndexes.filter { matchImage(rows[$0]) == nil && unavailability(of: rows[$0]) == nil })
     }
 
     @objc func runChecked() {
         runCapture(rows.indices.filter { checkedRows.contains(rows[$0].row) })
     }
 
+    @objc func changeWeChatMode() {
+        wechatAutomation.reset()
+        if autoWeChat.state == .on {
+            notice.stringValue = "下次截图微信链接时，会引导你选择内容窗口和标记顶部放大镜。"
+        }
+    }
+
     func runCapture(_ pending: [Int]) {
         guard !pending.isEmpty else { return }
         start {
-            let query = try self.groups()
+            let hasKeywordPages = pending.contains { self.linkPlatform(self.rows[$0]) == .web }
+            let query = hasKeywordPages ? try self.groups() : []
             var failed = 0
+            var unavailable = 0
             for (offset, index) in pending.enumerated() {
                 try Task.checkCancellation()
                 self.selectIndex(index)
@@ -756,10 +840,16 @@ final class LinkWord: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
                     try await self.captureBatchRow(index, groups: query)
                 } catch is CancellationError { throw CancellationError() }
                 catch {
-                    failed += 1
+                    let reason = (error as? UnavailableLink)?.errorDescription
+                    if reason != nil { unavailable += 1 }
+                    else { failed += 1 }
                     if self.rows[index].image == nil { self.rows[index].status = error.localizedDescription }
-                    self.rows[index].unavailableReason = (error as? UnavailableLink)?.errorDescription
+                    self.rows[index].unavailableReason = reason
                     try self.progress?.save(self.rows, keyword: self.key, removed: self.removedRows)
+                    if error is WeChatAutomationPause {
+                        NSApp.activate()
+                        throw error
+                    }
                     if error is ChromeUnavailable {
                         let count = self.rows.filter { self.matchImage($0) != nil }.count
                         throw Failure("Chrome 连接尚未恢复，已保存 \(count) 张。打开 Chrome 后点「截图未完成」可继续。")
@@ -768,30 +858,35 @@ final class LinkWord: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
                 self.refresh()
             }
             let missing = self.pendingIndexes.count
-            if failed > 0 {
-                self.notice.stringValue = "本次有 \(failed) 条未成功。还可重试的未完成网页有 \(missing) 条。"
-            } else {
-                self.notice.stringValue = missing == 0 ? "网页截图处理结束，可以导出 Word。"
-                    : "处理结束。还有 \(missing) 条网页未完成，可重新尝试。"
-            }
+            var result = ["处理结束。"]
+            if unavailable > 0 { result.append("已跳过 \(unavailable) 条不可用链接。") }
+            if failed > 0 { result.append("本次有 \(failed) 条未成功。") }
+            result.append(missing == 0 ? "可以导出 Word。" : "还有 \(missing) 条可重新尝试。")
+            self.notice.stringValue = result.joined()
         }
     }
 
     func captureBatchRow(_ index: Int, groups: [[String]]) async throws {
+        let platform = linkPlatform(rows[index])
+        if platform.needsWeChat {
+            try await captureWeChatRow(index, platform: platform)
+            return
+        }
+        let query = platform == .tencentStock ? [] : groups
         do {
             try await load(index)
-            try await capture(index, groups: groups)
+            try await capture(index, groups: query)
         } catch let previous where usesChrome && (previous is ChromeSessionInterrupted || previous is ChromeUnavailable) {
             notice.stringValue = "第 \(rows[index].row) 行的 Chrome 会话中断，正在重连"
             try await chrome.reconnect(after: previous)
             do {
                 try await load(index)
-                try await capture(index, groups: groups)
+                try await capture(index, groups: query)
             } catch is ChromeSessionInterrupted {
                 await chrome.close()
                 try Task.checkCancellation()
                 try await load(index, viaChrome: false)
-                try await capture(index, groups: groups, status: "内置浏览器补截")
+                try await capture(index, groups: query, status: "内置浏览器补截")
             }
         }
     }
@@ -800,6 +895,12 @@ final class LinkWord: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         let index = selectedIndex
         guard rows.indices.contains(index) else { return }
         start {
+            let platform = self.linkPlatform(self.rows[index])
+            if platform.needsWeChat {
+                try await self.captureWeChatRow(index, platform: platform)
+                self.previewSelection()
+                return
+            }
             try await self.load(index)
             self.notice.stringValue = self.activeUsesChrome
                 ? "可在 Chrome 的取证标签上完成登录或验证，再回来点「在当前页截图」。"
@@ -812,7 +913,7 @@ final class LinkWord: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         guard index == activeRow else { return }
         start {
             self.showBrowser(useChrome: self.activeUsesChrome)
-            let query = try self.groups()
+            let query = self.linkPlatform(self.rows[index]) == .tencentStock ? [] : try self.groups()
             if !self.activeUsesChrome { try await self.waitForPage() }
             do { try await self.capture(index, groups: query, allowCurrent: true) }
             catch {
@@ -826,6 +927,126 @@ final class LinkWord: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
     @objc func stopBatch() {
         task?.cancel()
         browser.stopLoading()
+    }
+
+    func captureWeChatRow(_ index: Int, platform: LinkPlatform) async throws {
+        guard autoWeChat.state == .on else {
+            try await captureInWeChat(index, platform: platform)
+            return
+        }
+        activeRow = nil
+        let item = rows[index]
+        guard let url = site(item.url) else { throw UnavailableLink("无有效网页链接") }
+        do {
+            try await wechatAutomation.prepare(in: window)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            wechatAutomation.reset()
+            throw WeChatAutomationPause(message: error.localizedDescription)
+        }
+        let captured: WeChatAutomation.Capture
+        do {
+            captured = try await wechatAutomation.screenshot(url: url, platform: platform)
+        } catch let unavailable as UnavailableLink {
+            throw unavailable
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            NSApp.activate()
+            let sheet = NSAlert()
+            sheet.messageText = "微信自动截图暂停 · 第 \(item.row) 行"
+            sheet.informativeText = error.localizedDescription
+            sheet.addButton(withTitle: "手动处理本条")
+            sheet.addButton(withTitle: "跳过本条")
+            sheet.addButton(withTitle: "结束批次").keyEquivalent = "\u{1b}"
+            let choice = await sheet.beginSheetModal(for: window)
+            switch choice {
+            case .alertFirstButtonReturn:
+                try await captureInWeChat(index, platform: platform)
+                return
+            case .alertSecondButtonReturn:
+                throw WeChatDeferred()
+            default:
+                throw CancellationError()
+            }
+        }
+        try Task.checkCancellation()
+        try storeWeChatImage(captured.image, for: index)
+        do {
+            try await captured.closeTabs()
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            NSApp.activate()
+            throw WeChatAutomationPause(message: "第 \(item.row) 行截图已保存。\(error.localizedDescription) 请关掉本条标签后点「截图未完成」。")
+        }
+        notice.stringValue = "第 \(item.row) 行微信截图已保存。"
+    }
+
+    func captureInWeChat(_ index: Int, platform: LinkPlatform) async throws {
+        let item = rows[index]
+        guard let url = site(item.url) else { throw UnavailableLink("无有效网页链接") }
+        activeRow = nil
+        var clipboardVersion = NSPasteboard.general.changeCount
+        var copied = false
+        var feedback = ""
+        while true {
+            try Task.checkCancellation()
+            let sheet = NSAlert()
+            sheet.messageText = "微信取证 · Excel 第 \(item.row) 行"
+            sheet.informativeText = [item.title, platform.weChatInstructions,
+                "如果微信要求登录或验证，请完成后再截图。", feedback]
+                .filter { !$0.isEmpty }.joined(separator: "\n\n")
+            sheet.addButton(withTitle: copied ? "保存微信截图" : "复制链接并切到微信")
+            sheet.addButton(withTitle: copied ? "重新复制并切到微信" : "已打开内容，直接截图")
+            sheet.addButton(withTitle: "从剪贴板保存图片")
+            sheet.addButton(withTitle: "跳过本条")
+            sheet.addButton(withTitle: "停止").keyEquivalent = "\u{1b}"
+            let reselect = NSButton(checkboxWithTitle: "重新选择微信内容窗口", target: nil, action: nil)
+            reselect.frame.size = reselect.fittingSize
+            sheet.accessoryView = reselect
+            let choice = await sheet.beginSheetModal(for: window)
+            if choice.rawValue == NSApplication.ModalResponse.alertFirstButtonReturn.rawValue + 4
+                || choice == .cancel || choice == .abort {
+                throw CancellationError()
+            }
+            if choice.rawValue == NSApplication.ModalResponse.alertFirstButtonReturn.rawValue + 3 {
+                throw WeChatDeferred()
+            }
+            do {
+                if (choice == .alertFirstButtonReturn && !copied) || (choice == .alertSecondButtonReturn && copied) {
+                    try await wechat.copyAndOpen(url)
+                    clipboardVersion = NSPasteboard.general.changeCount
+                    copied = true
+                    feedback = "链接已复制。请在微信打开本条内容，再返回这个窗口。"
+                    continue
+                }
+                let image: NSImage
+                if choice == .alertThirdButtonReturn {
+                    let clipboard = NSPasteboard.general
+                    guard clipboard.changeCount != clipboardVersion,
+                          let photo = clipboard.readObjects(forClasses: [NSImage.self])?.first as? NSImage else {
+                        feedback = "剪贴板里还没有本条的新截图。可用 Control + Shift + Command + 4 截取微信内容区域，再点「从剪贴板保存图片」。"
+                        continue
+                    }
+                    image = photo
+                } else {
+                    image = try await wechat.capture(reselect: reselect.state == .on, platform: platform)
+                }
+                try storeWeChatImage(image, for: index)
+                notice.stringValue = "第 \(item.row) 行微信截图已保存。"
+                return
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                feedback = error.localizedDescription
+            }
+        }
+    }
+
+    func storeWeChatImage(_ page: NSImage, for index: Int) throws {
+        try savePage(page, for: index, status: "微信截图")
     }
 
     func load(_ index: Int, viaChrome: Bool? = nil) async throws {
@@ -883,11 +1104,17 @@ final class LinkWord: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         }
         address.address = shot.url
         updateAddress()
-        window.contentView?.layoutSubtreeIfNeeded()
-        guard let barImage = address.image() else { throw Failure("地址栏截图失败") }
-        let imagePath = try nextImageURL()
-        try combine(barImage, page, at: imagePath)
-        try registerImage(imagePath, for: index, status: status ?? (shot.matched ? nil : "基础截图"))
+        try savePage(page, for: index, status: status ?? (shot.matched ? nil : "基础截图"))
+    }
+
+    func savePage(_ page: NSImage, for index: Int, status: String?) throws {
+        let path = try nextImageURL()
+        guard let pixels = page.cgImage(forProposedRect: nil, context: nil, hints: nil),
+              let png = NSBitmapImageRep(cgImage: pixels).representation(using: .png, properties: [:]) else {
+            throw Failure("无法保存截图")
+        }
+        try png.write(to: path, options: .atomic)
+        try registerImage(path, for: index, status: status)
     }
 
     func nextImageURL() throws -> URL {
@@ -944,7 +1171,7 @@ final class LinkWord: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
             try Task.checkCancellation()
             try shot.checkSameViewport(after)
             if automaticFallback && after.accessBlocked { throw Failure("内置浏览器需登录或验证，待补截图") }
-            return (shot, redactAccounts(in: image, before: shot, after: after))
+            return (shot, try redactAccounts(in: image, before: shot, after: after))
         } catch {
             _ = try? await read("finish")
             throw error
@@ -970,8 +1197,8 @@ final class LinkWord: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
             guard let bitmap = NSBitmapImageRep(data: try Data(contentsOf: raw)), let viewport = bitmap.cgImage else {
                 throw Failure("Chrome 未返回可用的网页截图")
             }
-            let image = NSImage(cgImage: viewport, size: NSSize(width: shot.width, height: shot.viewportHeight))
-            return (shot, redactAccounts(in: image, before: shot, after: after))
+            let image = NSImage(cgImage: viewport, size: .zero)
+            return (shot, try redactAccounts(in: image, before: shot, after: after))
         } catch {
             _ = try? await read("finish")
             throw error
@@ -985,40 +1212,27 @@ final class LinkWord: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         return try await read("prepare")
     }
 
-    func redactAccounts(in page: NSImage, before: BrowserShot, after: BrowserShot) -> NSImage {
+    func redactAccounts(in page: NSImage, before: BrowserShot, after: BrowserShot) throws -> NSImage {
         let rects = before.redactions + after.redactions
         guard !rects.isEmpty else { return page }
-        let bounds = NSRect(origin: .zero, size: page.size)
-        let scaleX = page.size.width / before.width
-        let scaleY = page.size.height / before.viewportHeight
-        let redacted = NSImage(size: page.size)
-        redacted.lockFocus()
-        page.draw(in: bounds)
-        NSColor(calibratedWhite: 0.90, alpha: 1).setFill()
+        guard let pixels = page.cgImage(forProposedRect: nil, context: nil, hints: nil),
+              let canvas = CGContext(data: nil, width: pixels.width, height: pixels.height, bitsPerComponent: 8,
+                                     bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                     bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            throw Failure("无法在截图上遮挡账号信息")
+        }
+        let bounds = CGRect(x: 0, y: 0, width: pixels.width, height: pixels.height)
+        let scaleX = bounds.width / before.width
+        let scaleY = bounds.height / before.viewportHeight
+        canvas.draw(pixels, in: bounds)
+        canvas.setFillColor(gray: 0.90, alpha: 1)
         for rect in rects {
             let target = NSRect(x: rect.minX * scaleX, y: bounds.height - rect.maxY * scaleY,
                                 width: rect.width * scaleX, height: rect.height * scaleY)
-            target.integral.intersection(bounds).fill()
+            canvas.fill(target.integral.intersection(bounds))
         }
-        redacted.unlockFocus()
-        return redacted
-    }
-
-    func combine(_ bar: NSImage, _ page: NSImage, at path: URL) throws {
-        let size = NSSize(width: page.size.width, height: bar.size.height + page.size.height)
-        let combined = NSImage(size: size)
-        combined.lockFocus()
-        NSColor.white.setFill()
-        NSRect(origin: .zero, size: size).fill()
-        page.draw(in: NSRect(origin: .zero, size: page.size))
-        bar.draw(in: NSRect(x: 0, y: page.size.height, width: size.width, height: bar.size.height))
-        combined.unlockFocus()
-        guard let tiff = combined.tiffRepresentation,
-              let bitmap = NSBitmapImageRep(data: tiff),
-              let png = bitmap.representation(using: .png, properties: [:]) else {
-            throw Failure("无法保存截图")
-        }
-        try png.write(to: path, options: .atomic)
+        guard let redacted = canvas.makeImage() else { throw Failure("无法保存已遮挡的截图") }
+        return NSImage(cgImage: redacted, size: .zero)
     }
 
     @objc func importScreenshot() {
@@ -1026,7 +1240,7 @@ final class LinkWord: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         guard rows.indices.contains(index) else { return }
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.png, .jpeg]
-        panel.message = "请选择第 \(rows[index].row) 行的截图，并检查网址和账号信息。"
+        panel.message = "请选择第 \(rows[index].row) 行的内容截图。"
         panel.beginSheetModal(for: window) { reply in
             guard reply == .OK, let input = panel.url else { return }
             self.start {
@@ -1043,16 +1257,25 @@ final class LinkWord: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
     }
 
     @objc func exportWord() {
+        saveWord(rows, suffix: "")
+    }
+
+    @objc func exportCheckedWord() {
+        saveWord(rows.filter { checkedRows.contains($0.row) }, suffix: "-勾选")
+    }
+
+    private func saveWord(_ selection: [Record], suffix: String) {
+        guard !selection.isEmpty else { return }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [UTType(filenameExtension: "docx")!]
-        panel.nameFieldStringValue = (sourceURL?.deletingPathExtension().lastPathComponent ?? "链接截图") + ".docx"
-        let count = rows.filter { matchImage($0) == nil }.count
+        panel.nameFieldStringValue = (sourceURL?.deletingPathExtension().lastPathComponent ?? "链接截图") + suffix + ".docx"
+        let count = selection.filter { matchImage($0) == nil }.count
         if count > 0 { panel.message = "有 \(count) 条缺少当前关键词的截图，导出时图片位置留空。" }
         panel.beginSheetModal(for: window) { reply in
             guard reply == .OK, let output = panel.url else { return }
             self.start {
                 let manifest = self.temp.appendingPathComponent("export.json")
-                var records = self.rows
+                var records = selection
                 for index in records.indices { records[index].image = self.matchImage(records[index]) }
                 try JSONEncoder().encode(records).write(to: manifest, options: .atomic)
                 let template = self.resource("版式", "docx").path
