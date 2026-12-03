@@ -137,6 +137,7 @@ final class LinkWord: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
     var closingChrome = false
     var fileButton: NSButton!
     var batchButton: NSButton!
+    var rerunButton: NSButton!
     var rerunCheckedButton: NSButton!
     var checkUnavailableButton: NSButton!
     var checkUndeletedButton: NSButton!
@@ -228,6 +229,8 @@ final class LinkWord: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         fileButton.keyEquivalent = "o"
         fileButton.keyEquivalentModifierMask = [.command]
         batchButton = button("截图未完成", #selector(runBatch), symbol: "viewfinder", primary: true)
+        rerunButton = button("重跑", #selector(rerunVisible), symbol: "arrow.clockwise")
+        rerunButton.toolTip = "重新截图当前列表中的链接，包括已有截图的条目。成功后用新截图替换旧截图。"
         rerunCheckedButton = button("截图勾选", #selector(runChecked))
         checkUnavailableButton = button("勾选不可用", #selector(checkUnavailable))
         checkUndeletedButton = button("勾选未删除", #selector(checkUndeleted))
@@ -273,7 +276,7 @@ final class LinkWord: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         sourceLabel.textColor = .secondaryLabelColor
         sourceLabel.lineBreakMode = .byTruncatingMiddle
         sourceLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 380).isActive = true
-        let top = horizontal([icon, brand, NSView(), fileButton, batchButton, stopButton, exportButton], gap: 10)
+        let top = horizontal([icon, brand, NSView(), fileButton, batchButton, rerunButton, stopButton, exportButton], gap: 10)
         top.setHuggingPriority(.defaultLow, for: .horizontal)
 
         autoWeChat.toolTip = "自动在电脑版微信顶部打开链接。首次运行需授权和标记放大镜。"
@@ -736,6 +739,7 @@ final class LinkWord: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
             rows.indices.contains($0) && matchImage(rows[$0]) == nil && unavailability(of: rows[$0]) == nil
         }
         batchButton.title = "截图未完成"
+        rerunButton.isEnabled = idle && !rerunnableIndexes.isEmpty
         rerunCheckedButton.isEnabled = idle && !checkedRows.isEmpty
         checkUnavailableButton.isEnabled = idle && rows.contains { unavailability(of: $0) != nil }
         checkUndeletedButton.isEnabled = idle && rows.contains { matchImage($0) != nil && unavailability(of: $0) == nil }
@@ -911,6 +915,14 @@ final class LinkWord: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         runCapture(visibleIndexes.filter { matchImage(rows[$0]) == nil && unavailability(of: rows[$0]) == nil })
     }
 
+    private var rerunnableIndexes: [Int] {
+        visibleIndexes.filter { rows.indices.contains($0) && site(rows[$0].url) != nil }
+    }
+
+    @objc func rerunVisible() {
+        runCapture(rerunnableIndexes)
+    }
+
     @objc func runChecked() {
         runCapture(rows.indices.filter { checkedRows.contains(rows[$0].row) })
     }
@@ -999,10 +1011,14 @@ final class LinkWord: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
                 self.previewSelection()
                 return
             }
-            try await self.load(index)
+            do {
+                try await self.load(index)
+            } catch let error as ChromeSessionInterrupted {
+                try await self.reopenChromeRow(index, after: error)
+            }
             self.notice.stringValue = self.activeUsesChrome
-                ? "可在 Chrome 的取证标签上完成登录或验证，再回来点「在当前页截图」。"
-                : "可在右侧展开正文或登录，再点「在当前页截图」。"
+                ? "可在 Chrome 的取证标签上完成登录或验证，再回来点「截取当前页」。"
+                : "可在右侧展开正文或登录，再点「截取当前页」。"
         }
     }
 
@@ -1013,13 +1029,26 @@ final class LinkWord: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
             self.showBrowser(useChrome: self.activeUsesChrome)
             let query = self.linkPlatform(self.rows[index]) == .tencentStock ? [] : try self.groups()
             if !self.activeUsesChrome { try await self.waitForPage() }
-            do { try await self.capture(index, groups: query, allowCurrent: true) }
-            catch {
-                if !(error is CancellationError) { self.rows[index].status = error.localizedDescription }
+            do {
+                try await self.capture(index, groups: query, allowCurrent: true)
+            } catch let error as ChromeSessionInterrupted {
+                try await self.reopenChromeRow(index, after: error)
+                self.notice.stringValue = "已在 Chrome 重新打开本条链接。请确认画面后，再点「截取当前页」。"
+                return
+            } catch {
+                if !(error is CancellationError), self.rows[index].image == nil {
+                    self.rows[index].status = error.localizedDescription
+                }
                 throw error
             }
             self.notice.stringValue = "第 \(self.rows[index].row) 行截图已保存。\(self.rows[index].status ?? "")"
         }
+    }
+
+    private func reopenChromeRow(_ index: Int, after error: ChromeSessionInterrupted) async throws {
+        notice.stringValue = "第 \(rows[index].row) 行的 Chrome 标签已失效，正在重新打开。"
+        try await chrome.reconnect(after: error)
+        try await load(index, viaChrome: true)
     }
 
     @objc func stopBatch() {

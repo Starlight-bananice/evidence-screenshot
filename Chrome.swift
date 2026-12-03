@@ -182,12 +182,15 @@ final class Chrome {
                 || message.contains("browser profile") && message.contains("not connected") {
                 throw ChromeUnavailable("Chrome 未连接。请打开已安装 OpenCLI 扩展的 Chrome 窗口后重试。")
             }
-            if ["attach_failed", "detached_mid_command", "target_closed", "tab_not_found",
+            let invalidTarget = message.contains("target tab ") &&
+                (message.contains("is not part of the current browser session") ||
+                 message.contains("could not be validated in the current browser session"))
+            if invalidTarget || ["attach_failed", "detached_mid_command", "target_closed", "tab_not_found",
                 "tab_closed", "stale_tab", "session_not_found"].contains(code)
                 || message.contains("detached while handling command") || message.contains("no tab with id")
                 || message.contains("attach failed: cannot access") {
                 tab = nil
-                throw ChromeSessionInterrupted("当前网页的 Chrome 取证会话中断，可以重试。")
+                throw ChromeSessionInterrupted("当前 Chrome 取证标签已失效，请重新打开网页。")
             }
             if code == "timeout" || message.contains("timed out") { throw CommandTimeout() }
             throw Failure(error.localizedDescription)
@@ -214,12 +217,12 @@ final class Chrome {
     }
 
     func evaluate(_ expression: String) async throws -> [String: Any] {
-        guard hasTab else { throw Failure("请先打开选中链接") }
+        guard hasTab else { throw ChromeSessionInterrupted("当前 Chrome 取证标签已失效，请重新打开网页。") }
         return try await object(command(["eval", expression] + tabOption))
     }
 
     func snapshot(to path: URL) async throws {
-        guard hasTab else { throw Failure("请先打开选中链接") }
+        guard hasTab else { throw ChromeSessionInterrupted("当前 Chrome 取证标签已失效，请重新打开网页。") }
         _ = try await command(["screenshot", path.path] + tabOption)
     }
 
