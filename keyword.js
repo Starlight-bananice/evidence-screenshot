@@ -101,6 +101,41 @@ function accessBlocked() {
   });
 }
 
+function inViewport(el) {
+  const rect = el.getBoundingClientRect();
+  if (rect.width < 8 || rect.height < 8 || rect.right <= 0 || rect.bottom <= 0 ||
+      rect.left >= innerWidth || rect.top >= innerHeight) return false;
+  const style = getComputedStyle(el);
+  return style.visibility === "visible" && style.opacity !== "0";
+}
+
+async function waitForContent(afterScroll) {
+  const start = performance.now();
+  const deadline = start + 12000;
+  const minimum = afterScroll ? 600 : 4000;
+  let lastChange = start;
+  let previous = "";
+  while (true) {
+    const text = document.body?.innerText?.trim() ?? "";
+    const media = [...document.querySelectorAll("img,video,svg,canvas,iframe,embed,object")].filter(inViewport);
+    const images = media.filter(el => el.tagName === "IMG");
+    const loadingText = /^(?:正在加载|加载中|loading)[\s.…。]*$/i.test(text);
+    const hasContent = !loadingText && (text.length > 0 ||
+      media.some(el => el.tagName !== "IMG" || el.naturalWidth > 0));
+    const busy = [...document.querySelectorAll('[aria-busy="true"]')].some(inViewport);
+    const ready = hasContent && document.readyState === "complete" && !busy &&
+      document.fonts?.status !== "loading" && images.every(img => img.complete);
+    const state = JSON.stringify([location.href, innerWidth, innerHeight, scrollX, scrollY,
+      text.length, text.slice(0, 1200), images.map(img => [img.currentSrc, img.clientWidth, img.clientHeight])]);
+    const now = performance.now();
+    if (!ready || state !== previous) lastChange = now;
+    if (ready && now - start >= minimum && now - lastChange >= 800) return true;
+    if (now >= deadline) return false;
+    previous = state;
+    await new Promise(resolve => setTimeout(resolve, 250));
+  }
+}
+
 function visibleText(el) {
   if (!el || el.closest(excluded)) return false;
   const header = el.closest("header");
@@ -171,6 +206,10 @@ function exposed(range) {
 if (phase === "finish") {
   restoreSearch();
   return snapshot();
+}
+if (phase === "ready" || phase === "settle") {
+  const contentReady = await waitForContent(phase === "settle");
+  return {...snapshot(), contentReady};
 }
 suppressSearch();
 if (!document.body || !groups.length || /^(image|video)\//.test(document.contentType)) return snapshot();

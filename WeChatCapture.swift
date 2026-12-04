@@ -28,6 +28,38 @@ struct WeChatDeferred: LocalizedError {
     let errorDescription: String? = "微信待截图"
 }
 
+private struct WeChatArticleFrame {
+    private static let width = 96
+    private static let height = 72
+    private let pixels: [UInt8]
+
+    init(_ image: CGImage) throws {
+        // Ignore the window's rounded outer corners and compare a small copy of the article area.
+        let width = Self.width
+        let height = Self.height
+        let inset = CGRect(x: 0, y: 0, width: image.width, height: image.height).insetBy(dx: 12, dy: 8)
+        guard let content = image.cropping(to: inset),
+              let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                      bytesPerRow: width, space: CGColorSpaceCreateDeviceGray(),
+                                      bitmapInfo: CGImageAlphaInfo.none.rawValue),
+              let bytes = context.data else { throw Failure("无法检查微信文章画面") }
+        context.interpolationQuality = .high
+        context.draw(content, in: CGRect(x: 0, y: 0, width: width, height: height))
+        pixels = Array(UnsafeBufferPointer(start: bytes.assumingMemoryBound(to: UInt8.self), count: width * height))
+    }
+
+    var hasContent: Bool {
+        let background = Int(pixels[Self.width * (Self.height / 2) + 4])
+        return pixels.count(where: { abs(Int($0) - background) >= 24 }) >= 18
+    }
+
+    func isStable(comparedTo previous: Self) -> Bool {
+        // Allow small changes such as a cursor or a status icon without accepting a large new image.
+        let changed = zip(pixels, previous.pixels).count(where: { abs(Int($0.0) - Int($0.1)) >= 14 })
+        return changed <= pixels.count / 100
+    }
+}
+
 @MainActor
 final class WeChatCapture: NSObject, SCContentSharingPickerObserver {
     static let bundleID = "com.tencent.xinWeChat"
@@ -113,14 +145,37 @@ final class WeChatCapture: NSObject, SCContentSharingPickerObserver {
         }
     }
 
+    func settledFrame(_ filter: SCContentFilter, platform: LinkPlatform, scale: CGFloat) async throws -> CGImage {
+        if platform == .wechatVideo {
+            try await Task.sleep(for: .seconds(1))
+            return try await rawFrame(filter)
+        }
+        let deadline = ContinuousClock.now + .seconds(14)
+        try await Task.sleep(for: .seconds(5))
+        var previous: WeChatArticleFrame?
+        while ContinuousClock.now < deadline {
+            let frame = try await rawFrame(filter)
+            let toolbar = try ToolbarPixels(frame, scale: scale)
+            let sample = try WeChatArticleFrame(Self.contentFrame(frame, toolbar: toolbar))
+            if let previous, sample.hasContent, sample.isStable(comparedTo: previous) { return frame }
+            previous = sample.hasContent ? sample : nil
+            try await Task.sleep(for: .seconds(1))
+        }
+        throw WeChatAutomationPause(message: "还没确认微信文章正文加载完成。请等内容显示后手动截图。")
+    }
+
     func resetWindow() { windowFilter = nil }
 
     static func contentImage(_ image: CGImage, toolbar: ToolbarPixels) throws -> NSImage {
+        NSImage(cgImage: try contentFrame(image, toolbar: toolbar), size: .zero)
+    }
+
+    private static func contentFrame(_ image: CGImage, toolbar: ToolbarPixels) throws -> CGImage {
         let strip = Int((toolbar.layout.heightInPoints * toolbar.scale).rounded())
         guard image.height > strip,
               let cropped = image.cropping(to: CGRect(x: 0, y: strip, width: image.width, height: image.height - strip))
         else { throw Failure("无法截取微信窗口内容") }
-        return NSImage(cgImage: cropped, size: .zero)
+        return cropped
     }
 
     private func selectWindow() async throws -> SCContentFilter {

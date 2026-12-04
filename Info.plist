@@ -8,8 +8,8 @@
   <key>CFBundleDisplayName</key><string>取证截图</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>2.2.11</string>
-  <key>CFBundleVersion</key><string>231</string>
+  <key>CFBundleShortVersionString</key><string>2.2.12</string>
+  <key>CFBundleVersion</key><string>232</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
   <key>NSScreenCaptureUsageDescription</key><string>将你选定的微信文章或视频窗口保存为当前 Excel 条目的截图。</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>

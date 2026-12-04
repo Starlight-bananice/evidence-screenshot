@@ -119,31 +119,24 @@ final class WeChatAutomation {
                let active = current.selectedTab(in: tabs),
                toolbar.selectedTab(in: originalTabs) == active, !current.sameTab(as: toolbar, in: active) {
                 // A page may replace the content of an existing tab. Keep that tab open.
-                if platform == .wechatVideo {
-                    try await Task.sleep(for: .seconds(1))
-                    frame = try await capture.rawFrame(filter)
-                    current = try ToolbarPixels(frame, scale: scale)
-                    guard let search = try? searchButton.location(in: current),
-                          current.tabs(before: search) == tabs, current.selectedTab(in: tabs) == active else { continue }
-                }
+                frame = try await capture.settledFrame(filter, platform: platform, scale: scale)
+                current = try ToolbarPixels(frame, scale: scale)
+                guard let search = try? searchButton.location(in: current),
+                      current.tabs(before: search) == tabs, current.selectedTab(in: tabs) == active else { continue }
                 return Capture(image: try WeChatCapture.contentImage(frame, toolbar: current)) {}
             }
             guard let first = tabs.first,
                   current.matchesLeadingTab(first, in: toolbar, original: firstOriginalTab),
                   let target = Self.openedTab(in: tabs, baseline: baseline, platform: platform, lastAttempt: lastAttempt)
             else { continue }
-            let switchedTab = current.selectedTab(in: tabs) != target
-            if switchedTab {
+            if current.selectedTab(in: tabs) != target {
                 try clickTab(target, scale: scale, in: selected.windowID)
                 try movePointerOffToolbar(in: selected.windowID)
             }
-            if switchedTab || platform == .wechatVideo {
-                try await Task.sleep(for: platform == .wechatVideo ? .seconds(1) : .milliseconds(450))
-                frame = try await capture.rawFrame(filter)
-                current = try ToolbarPixels(frame, scale: scale)
-                guard let search = try? searchButton.location(in: current), current.tabs(before: search) == tabs,
-                      current.selectedTab(in: tabs) == target else { continue }
-            }
+            frame = try await capture.settledFrame(filter, platform: platform, scale: scale)
+            current = try ToolbarPixels(frame, scale: scale)
+            guard let search = try? searchButton.location(in: current), current.tabs(before: search) == tabs,
+                  current.selectedTab(in: tabs) == target else { continue }
             let image = try WeChatCapture.contentImage(frame, toolbar: current)
             return Capture(image: image) {
                 try await self.closeOpenedTabs(from: baseline, expectedCount: tabs.count, scale: scale,

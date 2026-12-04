@@ -1221,7 +1221,7 @@ final class LinkWord: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         let shot: BrowserShot
         let page: NSImage
         notice.stringValue = groups.isEmpty
-            ? "正在截取第 \(rows[index].row) 行网页"
+            ? "正在等待第 \(rows[index].row) 行网页加载"
             : "正在查找第 \(rows[index].row) 行标题和正文中的关键词"
         if activeUsesChrome {
             (shot, page) = try await captureChrome(groups, allowCurrent: allowCurrent)
@@ -1277,6 +1277,9 @@ final class LinkWord: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
 
     func captureWebKit(_ groups: [[String]], allowCurrent: Bool, automaticFallback: Bool) async throws -> (BrowserShot, NSImage) {
         try checkAddress(browser.url?.absoluteString, allowCurrent: allowCurrent)
+        if responseError == "网页返回 HTTP 404" || responseError == "网页返回 HTTP 410" {
+            throw UnavailableLink("网页已失效（404/410）")
+        }
         let query = responseError == nil ? groups : []
         func read(_ phase: String) async throws -> BrowserShot {
             let result = try await browser.callAsyncJavaScript(script, arguments: ["groups": query, "phase": phase],
@@ -1333,10 +1336,22 @@ final class LinkWord: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
     }
 
     func prepareShot(_ groups: [[String]], read: (String) async throws -> BrowserShot) async throws -> BrowserShot {
-        let shot = try await read("prepare")
-        if shot.matched || groups.isEmpty { return shot }
-        try await Task.sleep(for: .milliseconds(500))
-        return try await read("prepare")
+        let ready = try await read("ready")
+        guard ready.contentReady || ready.pageMissing else {
+            throw Failure("网页正文或可见图片还未加载完成，可在当前页重试。")
+        }
+        var shot = try await read("prepare")
+        guard !groups.isEmpty, !shot.pageMissing else { return shot }
+        if !shot.matched {
+            try await Task.sleep(for: .milliseconds(500))
+            shot = try await read("prepare")
+        }
+        let settled = try await read("settle")
+        guard settled.contentReady || settled.pageMissing else {
+            throw Failure("网页当前位置的内容还未加载完成，可在当前页重试。")
+        }
+        try shot.checkSameViewport(settled)
+        return shot
     }
 
     func redactAccounts(in page: NSImage, before: BrowserShot, after: BrowserShot) throws -> NSImage {

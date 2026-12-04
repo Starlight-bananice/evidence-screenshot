@@ -93,6 +93,7 @@ struct BrowserShot {
     let scrollX: Double
     let scrollY: Double
     let matched: Bool
+    let contentReady: Bool
     let accessBlocked: Bool
     let pageMissing: Bool
     let redactions: [CGRect]
@@ -112,6 +113,7 @@ struct BrowserShot {
         self.scrollX = x
         self.scrollY = y
         self.matched = matched
+        contentReady = dictionary["contentReady"] as? Bool ?? false
         self.accessBlocked = dictionary["accessBlocked"] as? Bool ?? false
         self.pageMissing = dictionary["pageMissing"] as? Bool ?? false
         self.redactions = redactions.compactMap { box in
