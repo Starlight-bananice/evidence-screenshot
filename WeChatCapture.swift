@@ -68,7 +68,8 @@ final class WeChatCapture: NSObject, SCContentSharingPickerObserver {
         do {
             if platform == .wechatVideo { try await Task.sleep(for: .seconds(1)) }
             let frame = try await rawFrame(filter)
-            return try Self.contentImage(frame, pointScale: max(CGFloat(filter.pointPixelScale), 1))
+            let toolbar = try ToolbarPixels(frame, scale: max(CGFloat(filter.pointPixelScale), 1))
+            return try Self.contentImage(frame, toolbar: toolbar)
         } catch {
             windowFilter = nil
             throw error
@@ -114,9 +115,8 @@ final class WeChatCapture: NSObject, SCContentSharingPickerObserver {
 
     func resetWindow() { windowFilter = nil }
 
-    static func contentImage(_ image: CGImage, pointScale: CGFloat) throws -> NSImage {
-        // WeChat's desktop content window uses a tab strip above the page.
-        let strip = Int((42 * pointScale).rounded())
+    static func contentImage(_ image: CGImage, toolbar: ToolbarPixels) throws -> NSImage {
+        let strip = Int((toolbar.layout.heightInPoints * toolbar.scale).rounded())
         guard image.height > strip,
               let cropped = image.cropping(to: CGRect(x: 0, y: strip, width: image.width, height: image.height - strip))
         else { throw Failure("无法截取微信窗口内容") }

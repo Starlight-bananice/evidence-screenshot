@@ -47,7 +47,7 @@ final class WeChatAutomation {
         }
         let setup = NSAlert()
         setup.messageText = reselecting ? "重新选择微信窗口" : "设置微信自动截图"
-        setup.informativeText = "请先在电脑版微信打开「搜一搜」的内容窗口，收起正在输入的搜索框。继续后选择该窗口，再标记顶部标签栏的放大镜。"
+        setup.informativeText = "请先在电脑版微信打开「搜一搜」的内容窗口，收起网址输入框。继续后选择该窗口，再标记顶部的放大镜。新版微信的放大镜在窗口右上角。"
         setup.addButton(withTitle: "选择微信窗口")
         setup.addButton(withTitle: "取消")
         guard await setup.beginSheetModal(for: window) == .alertFirstButtonReturn else { throw CancellationError() }
@@ -116,21 +116,23 @@ final class WeChatAutomation {
             let added = tabs.count - baseline
             let lastAttempt = attempt == delays.count - 1
             if added == 0, lastAttempt, tabs == originalTabs,
-               let active = tabs.first(where: current.tabIsSelected),
-               toolbar.tabIsSelected(active), !current.sameTab(as: toolbar, in: active) {
+               let active = current.selectedTab(in: tabs),
+               toolbar.selectedTab(in: originalTabs) == active, !current.sameTab(as: toolbar, in: active) {
                 // A page may replace the content of an existing tab. Keep that tab open.
                 if platform == .wechatVideo {
                     try await Task.sleep(for: .seconds(1))
                     frame = try await capture.rawFrame(filter)
                     current = try ToolbarPixels(frame, scale: scale)
                     guard let search = try? searchButton.location(in: current),
-                          current.tabs(before: search) == tabs, current.tabIsSelected(active) else { continue }
+                          current.tabs(before: search) == tabs, current.selectedTab(in: tabs) == active else { continue }
                 }
-                return Capture(image: try WeChatCapture.contentImage(frame, pointScale: scale)) {}
+                return Capture(image: try WeChatCapture.contentImage(frame, toolbar: current)) {}
             }
-            guard let target = Self.openedTab(in: tabs, baseline: baseline, platform: platform, lastAttempt: lastAttempt)
+            guard let first = tabs.first,
+                  current.matchesLeadingTab(first, in: toolbar, original: firstOriginalTab),
+                  let target = Self.openedTab(in: tabs, baseline: baseline, platform: platform, lastAttempt: lastAttempt)
             else { continue }
-            let switchedTab = !current.tabIsSelected(target)
+            let switchedTab = current.selectedTab(in: tabs) != target
             if switchedTab {
                 try clickTab(target, scale: scale, in: selected.windowID)
                 try movePointerOffToolbar(in: selected.windowID)
@@ -140,9 +142,9 @@ final class WeChatAutomation {
                 frame = try await capture.rawFrame(filter)
                 current = try ToolbarPixels(frame, scale: scale)
                 guard let search = try? searchButton.location(in: current), current.tabs(before: search) == tabs,
-                      current.tabIsSelected(target) else { continue }
+                      current.selectedTab(in: tabs) == target else { continue }
             }
-            let image = try WeChatCapture.contentImage(frame, pointScale: scale)
+            let image = try WeChatCapture.contentImage(frame, toolbar: current)
             return Capture(image: image) {
                 try await self.closeOpenedTabs(from: baseline, expectedCount: tabs.count, scale: scale,
                                                filter: filter, windowID: selected.windowID, button: searchButton,
@@ -208,7 +210,7 @@ final class WeChatAutomation {
             if focusedTabs.count == baseline { return }
             guard focusedTabs.count == expectedCount, focusedTabs.count > baseline,
                   let selected = focusedTabs.last,
-                  focused.tabIsSelected(selected) else { continue }
+                  focused.selectedTab(in: focusedTabs) == selected else { continue }
             let bounds = try windowBounds(windowID)
             let point = CGPoint(x: bounds.minX + CGFloat(selected.lowerBound + selected.count / 2) / scale,
                                 y: bounds.minY + 20)
@@ -371,7 +373,13 @@ final class WeChatAutomation {
 
 }
 
-private struct ToolbarPixels {
+struct ToolbarPixels {
+    enum Layout {
+        case legacy, fixedRightSearch
+
+        var heightInPoints: CGFloat { self == .fixedRightSearch ? 47 : 42 }
+    }
+
     let image: CGImage
     let width: Int
     let height: Int
@@ -380,7 +388,8 @@ private struct ToolbarPixels {
 
     init(_ frame: CGImage, scale: CGFloat) throws {
         self.scale = scale
-        let rect = CGRect(x: 0, y: 0, width: frame.width, height: Int((42 * scale).rounded()))
+        let rect = CGRect(x: 0, y: 0, width: frame.width,
+                          height: Int((Layout.fixedRightSearch.heightInPoints * scale).rounded()))
         guard let image = frame.cropping(to: rect),
               let context = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8,
                                       bytesPerRow: image.width * 4, space: CGColorSpaceCreateDeviceRGB(),
@@ -400,23 +409,43 @@ private struct ToolbarPixels {
         return (Int(rgba[i]) + Int(rgba[i + 1]) + Int(rgba[i + 2])) / 3
     }
 
-    func tabIsSelected(_ tab: Range<Int>) -> Bool {
-        let y = Int((7 * scale).rounded())
-        let x = tab.lowerBound + tab.count / 2
-        return y < height && tab.count > 0 && x >= 0 && x < width && gray(x, y) >= 246
+    var layout: Layout {
+        // The new tab strip begins beside the traffic lights. The old one reserves this area for navigation arrows.
+        let left = Int((95 * scale).rounded())
+        let right = Int((123 * scale).rounded())
+        let edge = Int((8 * scale).rounded())
+        let background = Int((2 * scale).rounded())
+        guard right <= width, edge < height else { return .legacy }
+        let borderPixels = (left..<right).count(where: { gray($0, edge) <= gray($0, background) - 4 })
+        return borderPixels * 4 >= (right - left) * 3 ? .fixedRightSearch : .legacy
+    }
+
+    func selectedTab(in tabs: [Range<Int>]) -> Range<Int>? {
+        let newLayout = layout == .fixedRightSearch
+        if newLayout && tabs.count == 1 { return tabs.first }
+        let y = Int(((newLayout ? 12 : 7) * scale).rounded())
+        let background = Int((2 * scale).rounded())
+        guard y < height else { return nil }
+        let selected = tabs.filter { tab in
+            let x = tab.lowerBound + tab.count / 2
+            return newLayout ? gray(x, y) <= gray(x, background) - 6 : gray(x, y) >= 246
+        }
+        return selected.count == 1 ? selected.first : nil
     }
 
     func tabs(before search: CGPoint) -> [Range<Int>] {
-        let first = Int((125 * scale).rounded())
+        let newLayout = layout == .fixedRightSearch
+        let first = Int(((newLayout ? 82 : 125) * scale).rounded())
         let end = min(width, Int(search.x))
-        let edge = Int((35.5 * scale).rounded())
+        let edge = newLayout ? Int((40 * scale).rounded()) - 1 : Int((35.5 * scale).rounded())
         let background = Int((2 * scale).rounded())
+        let minimumContrast = newLayout ? 4 : 9
         guard end > first, edge < height else { return [] }
         // Tab bottoms have a continuous border. The narrower search button is excluded.
         var tabs: [Range<Int>] = []
         var start: Int?
         for x in first...end {
-            if x < end && gray(x, edge) < gray(x, background) - 8 {
+            if x < end && gray(x, edge) <= gray(x, background) - minimumContrast {
                 if start == nil { start = x }
             } else if let left = start {
                 if x - left >= Int((40 * scale).rounded()) { tabs.append(left..<x) }
@@ -467,10 +496,12 @@ private struct ToolbarPixels {
     }
 
     func hasSearchOutline(near point: CGPoint) -> Bool {
-        let start = max(0, Int(point.x) - Int(35 * scale))
-        let end = min(width, Int(point.x) + Int(370 * scale))
+        let layout = self.layout
+        let newLayout = layout == .fixedRightSearch
+        let start = max(0, Int(point.x) - Int((newLayout ? 370 : 35) * scale))
+        let end = min(width, Int(point.x) + Int((newLayout ? 35 : 370) * scale))
         guard end > start else { return false }
-        for y in 0..<height {
+        for y in 0..<Int((layout.heightInPoints * scale).rounded()) {
             var run = 0
             for x in start..<end {
                 let i = (y * width + x) * 4
@@ -488,11 +519,15 @@ private struct ToolbarPixels {
 }
 
 private struct SearchButton {
+    let layout: ToolbarPixels.Layout
     let yInPoints: CGFloat
+    let distanceFromRight: CGFloat
     let samples: [Int]
 
     init(toolbar: ToolbarPixels, point: CGPoint) throws {
+        layout = toolbar.layout
         yInPoints = point.y / toolbar.scale
+        distanceFromRight = (CGFloat(toolbar.width) - point.x) / toolbar.scale
         let center = (Int(point.x.rounded()), Int(point.y.rounded()))
         let step = max(1, Int(toolbar.scale.rounded()))
         let radius = 8 * step
@@ -511,6 +546,9 @@ private struct SearchButton {
     }
 
     func location(in toolbar: ToolbarPixels) throws -> CGPoint {
+        guard toolbar.layout == layout else {
+            throw WeChatAutomationPause(message: "微信标签栏布局已变化，请重新标记顶部放大镜。")
+        }
         let step = max(1, Int(toolbar.scale.rounded()))
         let radius = 8 * step
         let y = Int((yInPoints * toolbar.scale).rounded())
@@ -520,8 +558,14 @@ private struct SearchButton {
             throw WeChatAutomationPause(message: "微信标签栏尺寸已经变化。")
         }
         let offsets = stride(from: -radius, through: radius, by: 2 * step)
+        let candidates = radius..<(toolbar.width - radius)
+        let expectedX = toolbar.width - Int((distanceFromRight * toolbar.scale).rounded())
+        let drift = 12 * step
+        let searchRange = layout == .fixedRightSearch
+            ? ((expectedX - drift)..<(expectedX + drift + 1)).clamped(to: candidates)
+            : candidates
         var matches: [(Int, CGPoint)] = []
-        for x in radius..<(toolbar.width - radius) {
+        for x in searchRange {
             var best = (11 * samples.count, CGPoint.zero)
             for candidateY in minY...maxY {
                 var difference = 0
